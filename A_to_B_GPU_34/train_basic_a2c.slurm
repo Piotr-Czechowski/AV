@@ -3,10 +3,10 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=7
-#SBATCH --mem=25G
-#SBATCH --time=05:00:00
+#SBATCH --mem=8G
+#SBATCH --time=00:10:00
 #SBATCH --gpus=1
-#SBATCH --account=plgdyplomanci7-gpu-a100
+#SBATCH --account=plgdyplomanci8-gpu-a100
 #SBATCH --job-name=basic-a2c
 #SBATCH --output=basic-a2c-%j.log
 #SBATCH --error=basic-a2c-%j.log
@@ -20,7 +20,7 @@
 # Log when the reward first reaches each threshold:
 #   sbatch A_to_B_GPU_34/train_basic_a2c.slurm --reward-thresholds 0,50,100
 # Supported Town03 scenario IDs: 1-8 and 10-16.
-
+ml GCCcore/12.2.0 Python/3.10.8
 set -uo pipefail
 
 if [ -n "${SLURM_SUBMIT_DIR:-}" ]; then
@@ -264,6 +264,19 @@ cleanup() {
         done
         alive "${CARLA_PID}" && kill -TERM "${CARLA_PID}" 2>/dev/null
         wait "${CARLA_PID}" 2>/dev/null || true
+    fi
+    local profiler_root="${PROFILER_OUTDIR:-${STATE_DIR}}/profiling"
+    if compgen -G "${profiler_root}/episode/episode_w*_raw.csv" >/dev/null; then
+        echo "[A2C] processing episode profiler data."
+        "${VENV}/bin/python" "${AV_ROOT}/profiler/processing_episodes.py" \
+            --input-dir "${profiler_root}/episode" || \
+            echo "[A2C] warning: episode profiler processing failed." >&2
+    fi
+    if compgen -G "${profiler_root}/step/step_w*_raw.csv" >/dev/null; then
+        echo "[A2C] processing step profiler data."
+        "${VENV}/bin/python" "${AV_ROOT}/profiler/processing_steps.py" \
+            --input-dir "${profiler_root}/step" || \
+            echo "[A2C] warning: step profiler processing failed." >&2
     fi
     exit "${code}"
 }

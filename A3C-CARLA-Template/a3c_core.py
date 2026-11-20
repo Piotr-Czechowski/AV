@@ -12,9 +12,11 @@ field is required: a missing one is an AttributeError, not a second default.
 
 import contextlib
 import os
+import sys
 import time
 import gc
 import random
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from collections import namedtuple
 from datetime import datetime
 
@@ -29,6 +31,7 @@ from timing_utils import TimingAccumulator
 from training_logger import ResourceLogger, TrainingLogger
 from carla_wrapper import CarlaA3CWrapper
 from model import build_model
+from profiler.profiler import Profiler
 
 
 Transition = namedtuple(
@@ -452,6 +455,8 @@ class A3CWorker(mp.Process):
         self.total_steps = 0
         self.episode_count = 0
         self._initialized = False
+        self.step_profiler = Profiler(file_name="step", outdir=run_output_dir, worker_id=worker_id)
+        self.episode_profiler = Profiler(file_name="episode", outdir=run_output_dir, worker_id=worker_id)
 
     # -- setup --
 
@@ -754,12 +759,15 @@ class A3CWorker(mp.Process):
 
         try:
             while not self.shutdown_event.is_set():
+                self.episode_profiler.start()
                 try:
                     self._clear_rollout_buffers()
                     self.episode_count += 1
                     current_episode = \
                         self.global_network.increment_global_episode()
                     env.global_episode = current_episode
+                    self.episode_profiler.checkpoint('episode_setup')
+                    self.episode_profiler.log_value('episode', current_episode)
 
                     phase_start_time = timer.start()
                     self.sync_with_global()
@@ -768,6 +776,7 @@ class A3CWorker(mp.Process):
                     phase_start_time = timer.start()
                     obs = env.reset()
                     timer.record('env_reset', phase_start_time)
+                    self.episode_profiler.checkpoint('environment_reset')
 
                     done = False
                     episode_total_reward = 0.0
@@ -775,6 +784,7 @@ class A3CWorker(mp.Process):
                     steps_since_last_update = 0
                     ep_start = time.time()
 
+                    #step start
                     while not done and not self.shutdown_event.is_set():
                         global_t = self.global_network.increment_global_step(
                             1)
@@ -787,16 +797,22 @@ class A3CWorker(mp.Process):
                         steps_since_last_update += 1
                         self.total_steps += 1
 
+                        self.step_profiler.start()
+                        self.step_profiler.log_value("episode", self.episode_count)
+                        self.step_profiler.log_value("step", episode_step_count)
                         obs_tensors = obs_to_tensors(obs, self.device)
+                        self.step_profiler.checkpoint('state_processing')
 
                         phase_start_time = timer.start()
                         action, value_f, entropy_f = self.get_action(
                             obs_tensors)
                         timer.record('forward', phase_start_time)
+                        self.step_profiler.checkpoint('neural_network_computation')
 
                         phase_start_time = timer.start()
                         next_obs, reward, done, info = env.step(action)
                         timer.record('env_step', phase_start_time)
+                        self.step_profiler.checkpoint('simulation_interaction')
 
                         self.rewards.append(reward)
                         episode_total_reward += reward
@@ -820,6 +836,7 @@ class A3CWorker(mp.Process):
                                 maneuver=int(obs['maneuver']),
                             )
 
+                        self.step_profiler.checkpoint('transition_processing')
                         if steps_since_last_update >= \
                                 self.config.rollout_length or done:
                             self.compute_and_apply_gradients(
@@ -831,6 +848,7 @@ class A3CWorker(mp.Process):
                                 phase_start_time = timer.start()
                                 self.sync_with_global()
                                 timer.record('sync', phase_start_time)
+                            self.step_profiler.checkpoint('model_update')
                             if self.config.diag_log_interval > 0:
                                 update_number = \
                                     self.global_network.total_updates.value
@@ -861,12 +879,15 @@ class A3CWorker(mp.Process):
                                     global_t, training_logger):
                                 timer.record('checkpoint_save',
                                              phase_start_time)
+                        self.step_profiler.end()
 
                     # end of episode
+                    self.episode_profiler.checkpoint('taking_steps')
                     if self.episode_count % self.config.gc_interval == 0:
                         gc.collect()
                         if self.device.type == 'cuda':
                             torch.cuda.empty_cache()
+                    self.episode_profiler.checkpoint('maintenance')
 
                     duration = time.time() - ep_start
                     self._log_episode(
@@ -874,6 +895,7 @@ class A3CWorker(mp.Process):
                         self.global_network.global_step.value,
                         episode_total_reward, episode_step_count, duration,
                         interrupted=not done)
+                    self.episode_profiler.checkpoint('episode_logging')
 
                     if self.config.diag_log_wall_s > 0 and \
                             time.time() - last_diag_wall >= \
@@ -886,6 +908,7 @@ class A3CWorker(mp.Process):
                                 self.global_network.total_updates.value)
                         timer.log_and_reset('W{}'.format(self.worker_id))
                         last_diag_wall = time.time()
+                    self.episode_profiler.end()
 
                 except RuntimeError as e:
                     msg = str(e)
@@ -941,4 +964,7 @@ class A3CWorker(mp.Process):
                     env.env.client = None
             except Exception:
                 pass
+
+            self.step_profiler.save()
+            self.episode_profiler.save()
             print('[W{}] terminated'.format(self.worker_id), flush=True)

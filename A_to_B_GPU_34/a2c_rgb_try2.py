@@ -12,11 +12,13 @@ import pdb
 import queue
 import secrets
 import signal
+import sys
 import time
 import numpy as np
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import gc
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from collections import namedtuple
 import torch
@@ -39,6 +41,7 @@ from nets.a2c import DiscreteImageSpeedActor, ImageSpeedCritic
 
 from ACTIONS import ACTIONS as ac
 from utils import ColoredPrint
+from profiler.profiler import Profiler
 
 # GPU
 device = torch.device(settings.SHOULD_USE_CUDA)
@@ -58,6 +61,8 @@ action_type = settings.ACTION_TYPE
 camera_type = settings.CAMERA_TYPE
 load_model = settings.LOAD_MODEL
 state_dir = os.environ.get('A2C_STATE_DIR')
+profiler_outdir = (
+    os.environ.get('PROFILER_OUTDIR') or state_dir or os.getcwd())
 model_incr_load = os.path.join(
     state_dir, 'a2c_model.pth') if state_dir else \
     'A_to_B_GPU_34/PC_models/currently_trained/a2c_separate_image_speed.pth'
@@ -227,6 +232,10 @@ class DeepActorCriticAgent(mp.Process):
             self.critic.parameters(), lr=self.lr, weight_decay=1e-2)
         self.mean_reward = 0
         self.episode = 0
+        self.step_profiler = Profiler(
+            file_name='step', outdir=profiler_outdir, worker_id=0)
+        self.episode_profiler = Profiler(
+            file_name='episode', outdir=profiler_outdir, worker_id=0)
 
     def get_action(self, obs, speed, testing=False):
         if testing:
@@ -602,14 +611,18 @@ def handle_crash(results_queue):
         #     agent.environment.scenario_list = [6]
 
         save_image = True if agent.episode in episodes_to_save_images else False
-        
+
+        agent.episode_profiler.start()
+        agent.episode_profiler.log_value('episode', agent.episode)
         agent.environment.state_observer.reset()
+        agent.episode_profiler.checkpoint('episode_setup')
 
         state_rgb, speed = agent.environment.reset(
             save_image=save_image, episode=agent.episode)
 
         state_rgb = state_rgb / 255.0  # resize the tensor to [0, 1]
         speed_tensor = _normalized_speed_tensor(speed)
+        agent.episode_profiler.checkpoint('environment_reset')
 
         done = False
         ep_reward = 0.0 
@@ -628,12 +641,17 @@ def handle_crash(results_queue):
 
         while not done:
             episode_step += 1
+            agent.step_profiler.start()
+            agent.step_profiler.log_value('episode', agent.episode)
+            agent.step_profiler.log_value('step', episode_step)
 
             # perform_actions +=1  #perform every 0.2 seconds
             # if perform_actions%2==1:
                 # print(perform_actions)
 
             action = agent.get_action(state_rgb, speed_tensor, testing)
+            agent.step_profiler.checkpoint(
+                'neural_network_computation')
 
             # print(f'Saving image, {save_image}')
             if save_image:
@@ -644,6 +662,8 @@ def handle_crash(results_queue):
                 agent.environment.state_observer.draw_related_values()
                 agent.environment.state_observer.save_together()
 
+            agent.step_profiler.checkpoint('saving_image')
+
             if agent.action_type == 'discrete':
                 actions_counter[ac.ACTIONS_NAMES[agent.environment.action_space[action]]] += 1
             agent.environment.step_apply_action(action)
@@ -651,17 +671,23 @@ def handle_crash(results_queue):
             while not agent.environment.image_queue.empty():
                 _ = agent.environment.image_queue.get()
 
+            
+
             agent.environment.world.tick()
             agent.environment.step_apply_action(action)
             agent.environment.world.tick()
+            agent.step_profiler.checkpoint('simulation_interaction')
             
             save_image = True if agent.episode in episodes_to_save_images else False
 
+            agent.step_profiler.checkpoint('saving_image')
             (new_state, reward, done, route_distance, speed, distance_from_goal
              ) = agent.environment.step(
                 save_image=save_image,
                 episode=agent.episode,
                 step=episode_step)
+            agent.step_profiler.checkpoint('simulation_interaction')
+            agent.step_profiler.section_start('state_processing')
             max_speed_kmh = max(max_speed_kmh, speed)
             min_route_distance = min(min_route_distance, route_distance)
             # Episode statistics; success uses the env's own done flag.
@@ -684,18 +710,23 @@ def handle_crash(results_queue):
             if sum(agent.rewards) <= -6:
                 done = True
             # print("Step number: ", step_num, "reward: ", reward, "ep_reward: ", ep_reward)
+            agent.step_profiler.checkpoint('transition_processing')
             if not testing and (step_num >= 5 or done):
                 actor_loss, critic_loss, actor_lr, critic_lr = agent.optimize(
                     new_state, done, speed_tensor)
+                agent.step_profiler.checkpoint('model_update')
                 step_num = 0
             state_rgb = new_state
+            agent.step_profiler.end()
 
+        agent.episode_profiler.checkpoint('taking_steps')
         print(f'Episode {agent.episode} ended')
         episode_end_time = datetime.now()
         episode_time = episode_end_time - episode_start_time
         
         gc.collect()
         torch.cuda.empty_cache()
+        agent.episode_profiler.checkpoint('maintenance')
         # if agent.action_type == 'discrete':
         #     print(str(actions_counter))
 
@@ -783,6 +814,7 @@ def handle_crash(results_queue):
             if changed:
                 wandb.run.summary.update(changed)
                 sent_minmax.update(changed)
+        agent.episode_profiler.end('episode_logging')
 
         # print("Episode: {} \t ep_reward:{} \t mean_ep_rew:{}\t best_ep_reward:{} max_speed: {} distance_from_goal: {}".format(agent.episode,
         #                                                                                     ep_reward,
@@ -799,6 +831,8 @@ def handle_crash(results_queue):
             "session_elapsed_s": time.time() - session_start,
         })
         wandb.finish()
+    agent.step_profiler.save()
+    agent.episode_profiler.save()
     results_queue.put(1)
 
 

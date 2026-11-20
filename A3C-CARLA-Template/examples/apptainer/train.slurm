@@ -3,10 +3,10 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=7
-#SBATCH --mem=25G
-#SBATCH --time=20:50:00
+#SBATCH --mem=16G
+#SBATCH --time=00:5:00
 #SBATCH --gpus=1
-#SBATCH --account=plgdyplomanci7-gpu-a100
+#SBATCH --account=plgdyplomanci8-gpu-a100
 #SBATCH --job-name=a3c-carla
 #SBATCH --output=a3c-carla-log-%J.log
 #SBATCH --error=a3c-carla-log-%J.log
@@ -25,7 +25,7 @@
 #        --outdir DIR           directory of a new run
 #   -r,  --resume DIR           continue the run in DIR
 # Every other argument goes to train_a3c.py unchanged, e.g. --scenario 14 --steps 2000000
-
+ml GCCcore/12.2.0 Python/3.10.8
 set -uo pipefail
 
 GRACEFUL_SHUTDOWN_WAIT=75   # seconds training gets to write its last checkpoint
@@ -116,6 +116,18 @@ cleanup() {
         alive "${pid}" && kill -TERM "${pid}" 2>/dev/null
     done
     wait "${LAUNCHER_PID}" 2>/dev/null
+    if compgen -G "${OUTPUT_DIR}/profiling/episode/episode_w*_raw.csv" >/dev/null; then
+        echo "[PIPELINE] processing episode profiler data."
+        python ../profiler/processing_episodes.py \
+            --input-dir "${OUTPUT_DIR}/profiling/episode" || \
+            echo "[PIPELINE] warning: episode profiler processing failed." >&2
+    fi
+    if compgen -G "${OUTPUT_DIR}/profiling/step/step_w*_raw.csv" >/dev/null; then
+        echo "[PIPELINE] processing step profiler data."
+        python ../profiler/processing_steps.py \
+            --input-dir "${OUTPUT_DIR}/profiling/step" || \
+            echo "[PIPELINE] warning: step profiler processing failed." >&2
+    fi
     exit "${code}"
 }
 STOP_SIGNAL=TERM
