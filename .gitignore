@@ -161,3 +161,8 @@ A3C-CARLA-Template/runs/
 
 # All log files
 *.log
+
+
+# Mine stuff on BK branch ro work remotelly
+.DS_Store
+.agents/mcp_config.json

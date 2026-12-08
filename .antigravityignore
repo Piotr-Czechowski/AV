@@ -1,0 +1,17 @@
+.venv/
+venv/
+checkpoints/
+outputs/
+multirun/
+wandb/
+tb_logs/
+carla_recordings/
+*.ckpt
+*.pt
+*.pth
+*.mp4
+*.webm
+A3C-CARLA-Template/runs/
+.worktrees/
+A_to_B_GPU_34/model_incr.pth
+
